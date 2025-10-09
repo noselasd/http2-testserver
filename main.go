@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/tls"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -16,51 +17,87 @@ import (
 	"golang.org/x/net/http2/h2c"
 )
 
+var outputMode string
+
 func handleAllPaths(w http.ResponseWriter, r *http.Request) {
-	// Generate a unique filename based on timestamp and path
-	timestamp := time.Now().Format("20060102_150405_000")
-	safePath := strings.ReplaceAll(r.URL.Path, "/", "_")
-	if safePath == "" || safePath == "_" {
-		safePath = "root"
-	}
-	filename := fmt.Sprintf("requests/%s_%s_%s.txt", timestamp, r.Method, safePath)
-
-	// Create the file
-	file, err := os.Create(filename)
-	if err != nil {
-		log.Printf("Failed to create file %s: %v", filename, err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-	defer file.Close()
-
-	// Write request metadata to file
-	metadata := fmt.Sprintf("Method: %s\nPath: %s\nRemote Addr: %s\nUser-Agent: %s\nContent-Length: %d\nHeaders:\n",
-		r.Method, r.URL.Path, r.RemoteAddr, r.UserAgent(), r.ContentLength)
-
-	for name, values := range r.Header {
-		for _, value := range values {
-			metadata += fmt.Sprintf("  %s: %s\n", name, value)
+	if outputMode == "stdout" {
+		// Print to stdout mode
+		log.Printf("=== HTTP Request ===")
+		log.Printf("Method: %s", r.Method)
+		log.Printf("Path: %s", r.URL.Path)
+		log.Printf("Remote Addr: %s", r.RemoteAddr)
+		log.Printf("User-Agent: %s", r.UserAgent())
+		log.Printf("Content-Length: %d", r.ContentLength)
+		log.Printf("Headers:")
+		for name, values := range r.Header {
+			for _, value := range values {
+				log.Printf("  %s: %s", name, value)
+			}
 		}
+
+		// Read body into memory
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			log.Printf("Failed to read body: %v", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+
+		// Hex encode and print body
+		if len(body) > 0 {
+			log.Printf("Body (hex encoded):")
+			log.Printf("%s", hex.EncodeToString(body))
+		} else {
+			log.Printf("Body: (empty)")
+		}
+		log.Printf("===================")
+	} else {
+		// File mode (default behavior)
+		// Generate a unique filename based on timestamp and path
+		timestamp := time.Now().Format("20060102_150405_000")
+		safePath := strings.ReplaceAll(r.URL.Path, "/", "_")
+		if safePath == "" || safePath == "_" {
+			safePath = "root"
+		}
+		filename := fmt.Sprintf("requests/%s_%s_%s.txt", timestamp, r.Method, safePath)
+
+		// Create the file
+		file, err := os.Create(filename)
+		if err != nil {
+			log.Printf("Failed to create file %s: %v", filename, err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+		defer file.Close()
+
+		// Write request metadata to file
+		metadata := fmt.Sprintf("Method: %s\nPath: %s\nRemote Addr: %s\nUser-Agent: %s\nContent-Length: %d\nHeaders:\n",
+			r.Method, r.URL.Path, r.RemoteAddr, r.UserAgent(), r.ContentLength)
+
+		for name, values := range r.Header {
+			for _, value := range values {
+				metadata += fmt.Sprintf("  %s: %s\n", name, value)
+			}
+		}
+		metadata += "\nBody:\n"
+
+		nh, err := file.WriteString(metadata)
+		if err != nil {
+			log.Printf("Failed to write metadata to file %s: %v", filename, err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+
+		// Stream the request body to the file
+		nb, err := io.Copy(file, r.Body)
+		if err != nil {
+			log.Printf("Failed to stream body to file %s: %v", filename, err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+
+		log.Printf("Handled %s %s - wrote %d bytes to %s", r.Method, r.URL.Path, int64(nh)+nb, filename)
 	}
-	metadata += "\nBody:\n"
-
-	if _, err := file.WriteString(metadata); err != nil {
-		log.Printf("Failed to write metadata to file %s: %v", filename, err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	// Stream the request body to the file
-	bytesWritten, err := io.Copy(file, r.Body)
-	if err != nil {
-		log.Printf("Failed to stream body to file %s: %v", filename, err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	log.Printf("Handled %s %s - wrote %d bytes to %s", r.Method, r.URL.Path, bytesWritten, filename)
-
 }
 
 func generateSelfSignedCert() error {
@@ -93,11 +130,22 @@ func main() {
 	// Command line flags
 	useTLS := flag.Bool("tls", false, "Enable TLS/HTTPS mode. Self signed certificate is generated unless server.crt and server.key file exists already")
 	port := flag.String("port", "8080", "Port to listen on")
+	output := flag.String("output", "file", "Output mode: 'file' to write to files (default), 'stdout' to print to stdout with hex-encoded body")
 	flag.Parse()
 
-	// Create a directory for storing request bodies if it doesn't exist
-	if err := os.MkdirAll("requests", 0755); err != nil {
-		log.Fatal("Failed to create requests directory:", err)
+	// Set the global output mode
+	outputMode = *output
+
+	// Validate output mode
+	if outputMode != "file" && outputMode != "stdout" {
+		log.Fatal("Invalid output mode. Must be 'file' or 'stdout'")
+	}
+
+	// Create a directory for storing request bodies if it doesn't exist (only in file mode)
+	if outputMode == "file" {
+		if err := os.MkdirAll("requests", 0755); err != nil {
+			log.Fatal("Failed to create requests directory:", err)
+		}
 	}
 
 	// Create a handler that handles all paths
